@@ -1,20 +1,26 @@
 package com.rahim.agentgpt.tool.builtin;
 
 import com.rahim.agentgpt.tool.model.AgentTool;
+import java.math.BigDecimal;
+import java.math.MathContext;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.springframework.stereotype.Component;
 
 /**
- * Safe arithmetic expression evaluator implemented with a recursive-descent parser (no scripting/eval engine).
+ * High-precision calculator using {@link BigDecimal} for structured operations
+ * (ADD, SUBTRACT, MULTIPLY, DIVIDE, PERCENTAGE) and safe arithmetic expression parsing.
  */
 @Component
 public class CalculatorTool implements AgentTool {
 
     private static final String NAME = "calculator";
     private static final String DESCRIPTION =
-            "Safely evaluate mathematical expressions supporting +, -, *, /, parentheses, and decimals.";
+            "Perform exact decimal arithmetic using BigDecimal: ADD, SUBTRACT, MULTIPLY, DIVIDE, PERCENTAGE (e.g. 25% of 800), or evaluate an expression.";
+    private static final BigDecimal ONE_HUNDRED = BigDecimal.valueOf(100);
+    private static final MathContext DIVISION_CONTEXT = MathContext.DECIMAL128;
 
     @Override
     public String getName() {
@@ -28,45 +34,124 @@ public class CalculatorTool implements AgentTool {
 
     @Override
     public Map<String, Object> getParametersSchema() {
+        Map<String, Object> opProp = new LinkedHashMap<>();
+        opProp.put("type", "string");
+        opProp.put("enum", List.of("ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "PERCENTAGE"));
+        opProp.put("description", "Arithmetic operation to perform.");
+
+        Map<String, Object> aProp = new LinkedHashMap<>();
+        aProp.put("type", "number");
+        aProp.put("description", "First operand (or percentage value for PERCENTAGE, e.g. 25 for 25%).");
+
+        Map<String, Object> bProp = new LinkedHashMap<>();
+        bProp.put("type", "number");
+        bProp.put("description", "Second operand (or base value for PERCENTAGE, e.g. 800 for 25% of 800).");
+
         Map<String, Object> expressionProp = new LinkedHashMap<>();
         expressionProp.put("type", "string");
-        expressionProp.put("description", "Mathematical expression to evaluate, e.g. '(12 + 8) * 3 / 4'.");
+        expressionProp.put("description", "Optional mathematical expression, e.g. '(12 + 8) * 3 / 4'.");
 
         Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put("operation", opProp);
+        properties.put("a", aProp);
+        properties.put("b", bProp);
         properties.put("expression", expressionProp);
 
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);
-        schema.put("required", List.of("expression"));
         return schema;
     }
 
     @Override
     public Map<String, Object> execute(Map<String, Object> input) {
+        if (input == null) {
+            throw new IllegalArgumentException("Calculator input must not be null");
+        }
+
+        Object rawOp = input.get("operation");
+        if (rawOp instanceof String opStr && !opStr.isBlank()) {
+            return executeStructured(opStr.trim().toUpperCase(Locale.ROOT), input);
+        }
+
         Object rawExpression = input.get("expression");
         if (!(rawExpression instanceof String expression) || expression.isBlank()) {
-            throw new IllegalArgumentException("Input field 'expression' is required and must be a non-empty string");
+            throw new IllegalArgumentException(
+                    "Provide either 'operation' with numeric operands 'a' and 'b', or an 'expression' string"
+            );
         }
         if (expression.length() > 200) {
             throw new IllegalArgumentException("Expression must not exceed 200 characters");
         }
 
-        ExpressionParser parser = new ExpressionParser(expression);
-        double value = parser.parse();
-
-        if (!Double.isFinite(value)) {
-            throw new IllegalArgumentException("Expression result is not a finite number");
-        }
+        BigDecimal value = new ExpressionParser(expression).parse();
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("expression", expression.trim());
-        if (value == Math.rint(value) && Math.abs(value) < Long.MAX_VALUE) {
-            result.put("result", (long) value);
-        } else {
-            result.put("result", value);
-        }
+        result.put("result", normalize(value));
         return result;
+    }
+
+    private Map<String, Object> executeStructured(String operation, Map<String, Object> input) {
+        BigDecimal a = extractBigDecimal(input, "a");
+        BigDecimal b = extractBigDecimal(input, "b");
+
+        BigDecimal value = switch (operation) {
+            case "ADD" -> a.add(b);
+            case "SUBTRACT" -> a.subtract(b);
+            case "MULTIPLY" -> a.multiply(b);
+            case "DIVIDE" -> {
+                if (b.compareTo(BigDecimal.ZERO) == 0) {
+                    throw new IllegalArgumentException("Division by zero is not allowed");
+                }
+                yield a.divide(b, DIVISION_CONTEXT);
+            }
+            case "PERCENTAGE" -> a.divide(ONE_HUNDRED, DIVISION_CONTEXT).multiply(b);
+            default -> throw new IllegalArgumentException(
+                    "Unsupported operation: " + operation
+                            + ". Allowed operations: ADD, SUBTRACT, MULTIPLY, DIVIDE, PERCENTAGE"
+            );
+        };
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("operation", operation);
+        result.put("a", normalize(a));
+        result.put("b", normalize(b));
+        result.put("result", normalize(value));
+        return result;
+    }
+
+    private BigDecimal extractBigDecimal(Map<String, Object> input, String key) {
+        Object raw = input.get(key);
+        if (raw == null) {
+            throw new IllegalArgumentException("Input field '" + key + "' is required and must be a number");
+        }
+        if (raw instanceof BigDecimal bd) {
+            return bd;
+        }
+        if (raw instanceof Number number) {
+            String text = number.toString();
+            if ("NaN".equals(text) || "Infinity".equals(text) || "-Infinity".equals(text)) {
+                throw new IllegalArgumentException("Input field '" + key + "' must be a finite number");
+            }
+            return new BigDecimal(text);
+        }
+        if (raw instanceof String str && !str.isBlank()) {
+            try {
+                return new BigDecimal(str.trim());
+            } catch (NumberFormatException ex) {
+                throw new IllegalArgumentException("Input field '" + key + "' must be a valid number");
+            }
+        }
+        throw new IllegalArgumentException("Input field '" + key + "' must be a valid number");
+    }
+
+    private BigDecimal normalize(BigDecimal value) {
+        if (value.compareTo(BigDecimal.ZERO) == 0) {
+            return BigDecimal.ZERO;
+        }
+        BigDecimal stripped = value.stripTrailingZeros();
+        return stripped.scale() < 0 ? stripped.setScale(0) : stripped;
     }
 
     private static final class ExpressionParser {
@@ -94,8 +179,8 @@ public class CalculatorTool implements AgentTool {
             return false;
         }
 
-        private double parse() {
-            double result = parseExpression();
+        private BigDecimal parse() {
+            BigDecimal result = parseExpression();
             while (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
                 nextChar();
             }
@@ -105,45 +190,45 @@ public class CalculatorTool implements AgentTool {
             return result;
         }
 
-        private double parseExpression() {
-            double result = parseTerm();
+        private BigDecimal parseExpression() {
+            BigDecimal result = parseTerm();
             while (true) {
                 if (eat('+')) {
-                    result += parseTerm();
+                    result = result.add(parseTerm());
                 } else if (eat('-')) {
-                    result -= parseTerm();
+                    result = result.subtract(parseTerm());
                 } else {
                     return result;
                 }
             }
         }
 
-        private double parseTerm() {
-            double result = parseFactor();
+        private BigDecimal parseTerm() {
+            BigDecimal result = parseFactor();
             while (true) {
                 if (eat('*')) {
-                    result *= parseFactor();
+                    result = result.multiply(parseFactor());
                 } else if (eat('/')) {
-                    double divisor = parseFactor();
-                    if (divisor == 0.0) {
+                    BigDecimal divisor = parseFactor();
+                    if (divisor.compareTo(BigDecimal.ZERO) == 0) {
                         throw new IllegalArgumentException("Division by zero is not allowed");
                     }
-                    result /= divisor;
+                    result = result.divide(divisor, DIVISION_CONTEXT);
                 } else {
                     return result;
                 }
             }
         }
 
-        private double parseFactor() {
+        private BigDecimal parseFactor() {
             if (eat('+')) {
                 return parseFactor();
             }
             if (eat('-')) {
-                return -parseFactor();
+                return parseFactor().negate();
             }
 
-            double result;
+            BigDecimal result;
             int startPos = this.pos;
             if (eat('(')) {
                 result = parseExpression();
@@ -156,7 +241,7 @@ public class CalculatorTool implements AgentTool {
                 }
                 String token = input.substring(startPos, this.pos);
                 try {
-                    result = Double.parseDouble(token);
+                    result = new BigDecimal(token);
                 } catch (NumberFormatException ex) {
                     throw new IllegalArgumentException("Invalid number: " + token);
                 }
